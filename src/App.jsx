@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Coins,
   LogOut,
@@ -60,6 +60,8 @@ const DEFAULT_STATE = {
   categoryBudgets: {}
 };
 
+const LOCAL_SYNC_OWNER_KEY = 'baonwise_sync_owner';
+
 function loadLocalState() {
   try {
     const saved = JSON.parse(localStorage.getItem('baonwise_state'));
@@ -67,6 +69,12 @@ function loadLocalState() {
   } catch {
     return DEFAULT_STATE;
   }
+}
+
+function mergeTransactions(localItems, remoteItems) {
+  const itemsById = new Map(localItems.map((item) => [item.id, item]));
+  remoteItems.forEach((item) => itemsById.set(item.id, item));
+  return [...itemsById.values()];
 }
 
 function today() {
@@ -98,54 +106,101 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [cloudReady, setCloudReady] = useState(false);
+  const [syncError, setSyncError] = useState('');
+  const stateRef = useRef(state);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', state.theme === 'dark');
   }, [state.theme]);
 
   useEffect(() => {
+    stateRef.current = state;
     localStorage.setItem('baonwise_state', JSON.stringify(state));
   }, [state]);
 
   useEffect(() => {
     let unsubscribeSnapshot;
-    const unsubscribeAuth = onAuthStateChanged(auth, async (signedInUser) => {
+    let authGeneration = 0;
+    const unsubscribeAuth = onAuthStateChanged(auth, (signedInUser) => {
+      const generation = ++authGeneration;
       setUser(signedInUser);
       setAuthLoading(false);
+      setCloudReady(false);
+      setSyncError('');
+      if (unsubscribeSnapshot) unsubscribeSnapshot();
+      unsubscribeSnapshot = undefined;
 
-      if (!signedInUser) {
-        setCloudReady(false);
-        if (unsubscribeSnapshot) unsubscribeSnapshot();
-        return;
-      }
+      if (!signedInUser) return;
 
-      const stateRef = doc(db, 'users', signedInUser.uid, 'baonwise', 'state');
-      const remote = await getDoc(stateRef);
-      if (!remote.exists()) {
-        await setDoc(stateRef, state);
-      } else {
-        setState({ ...DEFAULT_STATE, ...remote.data() });
-      }
+      const stateDoc = doc(db, 'users', signedInUser.uid, 'baonwise', 'state');
+      const initializeCloud = async () => {
+        try {
+          const remote = await getDoc(stateDoc);
+          if (generation !== authGeneration) return;
+          if (!remote.exists()) await setDoc(stateDoc, stateRef.current);
+          else if (!localStorage.getItem(LOCAL_SYNC_OWNER_KEY)) {
+            const remoteState = { ...DEFAULT_STATE, ...remote.data() };
+            const localState = stateRef.current;
+            const mergedState = {
+              ...remoteState,
+              expenses: mergeTransactions(localState.expenses, remoteState.expenses),
+              incomes: mergeTransactions(localState.incomes, remoteState.incomes),
+              transfers: mergeTransactions(localState.transfers, remoteState.transfers)
+            };
+            if (
+              mergedState.expenses.length > remoteState.expenses.length ||
+              mergedState.incomes.length > remoteState.incomes.length ||
+              mergedState.transfers.length > remoteState.transfers.length
+            ) {
+              await setDoc(stateDoc, mergedState);
+            }
+          }
+          if (generation !== authGeneration) return;
 
-      unsubscribeSnapshot = onSnapshot(stateRef, (snapshot) => {
-        if (snapshot.exists()) setState({ ...DEFAULT_STATE, ...snapshot.data() });
-        setCloudReady(true);
-      });
+          unsubscribeSnapshot = onSnapshot(stateDoc, (snapshot) => {
+            if (!snapshot.exists()) {
+              setCloudReady(false);
+              setSyncError('Your cloud data could not be found.');
+              return;
+            }
+            localStorage.setItem(LOCAL_SYNC_OWNER_KEY, signedInUser.uid);
+            setState({ ...DEFAULT_STATE, ...snapshot.data() });
+            setCloudReady(true);
+            setSyncError('');
+          }, (error) => {
+            setCloudReady(false);
+            setSyncError(error.message);
+          });
+        } catch (error) {
+          if (generation === authGeneration) {
+            setCloudReady(false);
+            setSyncError(error.message);
+          }
+        }
+      };
+      void initializeCloud();
+    }, (error) => {
+      setAuthLoading(false);
+      setCloudReady(false);
+      setSyncError(error.message);
     });
 
     return () => {
+      authGeneration += 1;
       unsubscribeAuth();
       if (unsubscribeSnapshot) unsubscribeSnapshot();
     };
   }, []);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || !cloudReady) return;
     const timeout = window.setTimeout(() => {
-      setDoc(doc(db, 'users', user.uid, 'baonwise', 'state'), state).catch(() => {});
+      setDoc(doc(db, 'users', user.uid, 'baonwise', 'state'), state)
+        .then(() => setSyncError(''))
+        .catch((error) => setSyncError(error.message));
     }, 300);
     return () => window.clearTimeout(timeout);
-  }, [state, user]);
+  }, [state, user, cloudReady]);
 
   const balances = useMemo(() => {
     const baseCash = Number(state.allowance) || 0;
@@ -350,7 +405,13 @@ export default function App() {
                 <LogOut size={15} />
               </button>
             ) : (
-              <button className="signin" onClick={() => signInWithPopup(auth, googleProvider)}>Sign in</button>
+              <button className="signin" onClick={async () => {
+                try {
+                  await signInWithPopup(auth, googleProvider);
+                } catch (error) {
+                  setSyncError(error.message);
+                }
+              }}>Sign in</button>
             )}
             <button className="icon-button" aria-label="Toggle theme" onClick={() => setState((p) => ({ ...p, theme: p.theme === 'light' ? 'dark' : 'light' }))}>
               {state.theme === 'dark' ? <Sun /> : <Moon />}
@@ -372,7 +433,13 @@ export default function App() {
           </form>
         </section>
 
-        {user && <p className="cloud-status">{cloudReady ? '✓ Synced to your account' : 'Syncing your account...'}</p>}
+        {!authLoading && <p className={`cloud-status${syncError ? ' error' : ''}`}>
+          {syncError
+            ? `Sync issue: ${syncError}`
+            : user
+              ? cloudReady ? '✓ Synced to your account' : 'Syncing your account...'
+              : 'Sign in with the same Google account on each device to sync your data.'}
+        </p>}
 
         <section className="kpis">
           <div className="card kpi"><div className="kpi-head"><span>Total Budget</span><PiggyBank /></div><strong>{money(balances.totalBudget)}</strong><small>{state.cycleDays === 7 ? 'Weekly' : 'Monthly'} (Cash {money(state.allowance)} • Online {money(state.onlineStart)}{balances.totalExtra > 0 ? ` • +${money(balances.totalExtra)} extra` : ''})</small></div>
