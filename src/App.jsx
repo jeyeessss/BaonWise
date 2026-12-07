@@ -107,6 +107,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [cloudReady, setCloudReady] = useState(false);
   const [syncError, setSyncError] = useState('');
+  const [syncRetry, setSyncRetry] = useState(0);
   const stateRef = useRef(state);
 
   useEffect(() => {
@@ -121,10 +122,10 @@ export default function App() {
   useEffect(() => {
     let unsubscribeSnapshot;
     let authGeneration = 0;
-    const unsubscribeAuth = onAuthStateChanged(auth, (signedInUser) => {
+    let activeUser;
+
+    const initializeCloud = (signedInUser) => {
       const generation = ++authGeneration;
-      setUser(signedInUser);
-      setAuthLoading(false);
       setCloudReady(false);
       setSyncError('');
       if (unsubscribeSnapshot) unsubscribeSnapshot();
@@ -133,7 +134,7 @@ export default function App() {
       if (!signedInUser) return;
 
       const stateDoc = doc(db, 'users', signedInUser.uid, 'baonwise', 'state');
-      const initializeCloud = async () => {
+      const loadCloud = async () => {
         try {
           const remote = await getDoc(stateDoc);
           if (generation !== authGeneration) return;
@@ -178,19 +179,31 @@ export default function App() {
           }
         }
       };
-      void initializeCloud();
+      void loadCloud();
+    };
+
+    const unsubscribeAuth = onAuthStateChanged(auth, (signedInUser) => {
+      activeUser = signedInUser;
+      setUser(signedInUser);
+      setAuthLoading(false);
+      initializeCloud(signedInUser);
     }, (error) => {
       setAuthLoading(false);
       setCloudReady(false);
       setSyncError(error.message);
     });
+    const retryWhenOnline = () => {
+      if (activeUser) initializeCloud(activeUser);
+    };
+    window.addEventListener('online', retryWhenOnline);
 
     return () => {
       authGeneration += 1;
       unsubscribeAuth();
+      window.removeEventListener('online', retryWhenOnline);
       if (unsubscribeSnapshot) unsubscribeSnapshot();
     };
-  }, []);
+  }, [syncRetry]);
 
   useEffect(() => {
     if (!user || !cloudReady) return;
@@ -435,7 +448,7 @@ export default function App() {
 
         {!authLoading && <p className={`cloud-status${syncError ? ' error' : ''}`}>
           {syncError
-            ? `Sync issue: ${syncError}`
+            ? <>{`Sync issue: ${syncError}`} <button className="sync-retry" type="button" onClick={() => setSyncRetry((attempt) => attempt + 1)}>Retry</button></>
             : user
               ? cloudReady ? '✓ Synced to your account' : 'Syncing your account...'
               : 'Sign in with the same Google account on each device to sync your data.'}
